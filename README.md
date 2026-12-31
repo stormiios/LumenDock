@@ -1,25 +1,37 @@
-# LumenDock — Taskbar Preview v0.4.2
+# LumenDock 1.0.0 – Windows 11 taskbar
 
-[**Download LumenDock for Windows x64**](https://github.com/stormiios/LumenDock/releases/download/v0.4.2-taskbar-preview/LumenDock-Taskbar-0.4.2-Windows-x64.zip) · [Release notes and checksum](https://github.com/stormiios/LumenDock/releases/tag/v0.4.2-taskbar-preview)
+[**Download LumenDock Setup for Windows x64**](https://github.com/stormiios/LumenDock/releases/download/v1.0.0/LumenDock-Setup.exe) · [Portable ZIP](https://github.com/stormiios/LumenDock/releases/download/v1.0.0/LumenDock-Taskbar-1.0.0-Windows-x64.zip) · [Release notes and checksums](https://github.com/stormiios/LumenDock/releases/tag/v1.0.0)
 
-Independent Rust desktop customization for the original Windows 11 taskbar. This taskbar-only preview adds rounded glass islands and a restrained optical material while Explorer continues to own its real app icons, system tray, notification access, clock and input.
+Independent Rust desktop customization for the original Windows 11 taskbar. LumenDock gives the native app and system-tray regions rounded optical-glass capsules while Explorer continues to own its application icons, notification access, clock, volume/network controls and input.
 
-## Download and test
+## Features
 
-1. Download the Windows x64 ZIP above (530 KiB).
-2. Extract the whole folder and double-click `lumen.exe`. No Git or terminal required.
-3. Ctrl+Alt+Shift+L opens material settings. Ctrl+Alt+Shift+Q or `lumen.exe --exit` restores the taskbar. `lumen.exe --restore` additionally removes this exact copy’s optional startup registration. Exit other taskbar stylers before testing.
+- Optical V5 rim: stronger wallpaper lens on the active desktop, with bounded sampling and fallback; local reflections and a stable center.
+- Subtle hover light stays within the appropriate capsule.
+- Trailing system-tray padding adjusts where monitor/work-area space permits; native controls are not repositioned.
+- Material presets, reduced-motion preference, and reversible taskbar styling.
+
+## Download and use
+
+1. Download and run the Windows x64 Setup above (or extract the entire portable ZIP and double-click `lumen.exe`).
+2. No Git or terminal required. The installer and portable executable are unsigned.
+3. Ctrl+Alt+Shift+L opens material settings. Ctrl+Alt+Shift+Q or `lumen.exe --exit` restores the taskbar. `lumen.exe --restore` additionally removes this exact copy's optional startup registration.
+
+Exit other taskbar stylers before using LumenDock. Sign-in startup is optional. No administrator permissions or Windhawk required.
 
 ## Build
 
 Requires stable Rust (edition 2024), Visual Studio C++ Build Tools and Windows SDK.
 
+    cargo fmt -- --check
     cargo test --locked
     cargo clippy --locked --all-targets -- -D warnings
     cargo build --release --locked
 
-## Status and limitations
+## Compatibility and limitations
 
-This is a preview tested on one Windows 11 x64 build 26300.10251 (26H2), not a universal compatibility guarantee. Eighteen automated tests passed for the stable build; an original taskbar restore and restart were verified on the test PC. The native material is wallpaper-aware in supported desktop conditions, not arbitrary live-window refraction. No system file patching, Windhawk dependency or continuous screen capture. Quick Settings and Start replacements are intentionally not included. The executable is not code-signed; consult SHA256 in the release.
+Windows 11 x64. Taskbar integration and restore were tested on Windows 11 build 26300.10251 (26H2); not every build, DPI, display configuration, custom shell or auto-hide mode has been verified. Keep the restore command available and quit if anything behaves unexpectedly.
+
+Wallpaper refraction applies only when the desktop background is active and suitable source data is available; it is not arbitrary live-window refraction. The material switches to a capture-free fallback when the desktop source is not valid. No continuous screen capture, system-file patching, or separate Start, Quick Settings or notification flyout replacement is included. The portable executable is unsigned; consult its SHA256 in the release and run it only if you trust the source.
 
 Third-party library notices are in the binary ZIP. The public source licensing decision is pending; no broad redistribution license is implied by public visibility.
