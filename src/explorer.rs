@@ -301,6 +301,24 @@ fn spans(w: i32, pad: i32, buttons: &[(i32, i32, bool)]) -> Option<[(i32, i32); 
         (b.0 - pad, (b.1 + pad).min(w)),
     ])
 }
+/// Only enlarge the trailing material edge; never shrink existing native control
+/// coverage or alter the leading edge, app pill, or measured hit targets.
+/// Preserve one physical pixel of breathing room when adding new padding.
+fn tray_trailing_padding(tray: (i32, i32), w: i32, right_limit: i32, extra: i32) -> (i32, i32) {
+    let safe_right = right_limit.min(w).saturating_sub(1);
+    let right = tray
+        .1
+        .saturating_add(extra.max(0))
+        .min(safe_right)
+        .max(tray.1);
+    (tray.0, right)
+}
+fn tray_right_limit(w: i32, left: i32, monitor_right: i32, work_right: i32) -> i32 {
+    monitor_right
+        .min(work_right)
+        .saturating_sub(left)
+        .clamp(0, w)
+}
 fn measure(api: &IUIAutomation, h: HWND) -> io::Result<Layout> {
     // SAFETY: The caller initializes COM for this thread. Query only the taskbar's accessibility tree. Interface refs are owned by windows-rs.
     unsafe {
@@ -336,8 +354,19 @@ fn measure(api: &IUIAutomation, h: HWND) -> io::Result<Layout> {
                 buttons.push((bounds.left - rect.left, bounds.right - rect.left, tray))
             }
         }
-        let [apps, tray] = spans(w, px(13., scale as f32 / 96.), &buttons)
+        let [apps, mut tray] = spans(w, px(13., scale as f32 / 96.), &buttons)
             .ok_or_else(|| io::Error::other("No safe split between Explorer controls"))?;
+        // Read only this taskbar's monitor. A missing monitor or insufficient
+        // usable space leaves the previously verified geometry unchanged.
+        let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+            let limit = tray_right_limit(w, rect.left, info.rcMonitor.right, info.rcWork.right);
+            tray = tray_trailing_padding(tray, w, limit, px(4., scale as f32 / 96.));
+        }
         Ok(Layout {
             left: rect.left,
             top: rect.top,
@@ -387,7 +416,127 @@ struct WallpaperBand {
     monitor: (i32, i32, i32, i32),
 }
 
+fn usable_wallpaper(band: &WallpaperBand, layout: Layout) -> bool {
+    let (l, t, r, b) = band.monitor;
+    let (x, y) = band.origin;
+    let p = &band.pixels;
+    x == l
+        && y >= t
+        && p.w >= 2
+        && p.h >= 2
+        && p.w.checked_mul(p.h) == Some(p.data.len())
+        && i64::from(r) - i64::from(l) == p.w as i64
+        && i64::from(b) - i64::from(y) == p.h as i64
+        && layout.left >= l
+        && i64::from(layout.left) + i64::from(layout.w) <= i64::from(r)
+        && layout.top >= y
+        && i64::from(layout.top) + i64::from(layout.h) <= i64::from(b)
+}
+
+// Wallpaper optics tuning (DIP; center safety always wins on short pills).
+const LENS_WIDTH_DIP: f32 = 14.;
+const LENS_CORE_RADIUS_DIP: f32 = 10.;
+const LENS_DISPLACE_DIP: f32 = 26.;
+const LENS_END_EXTRA_DIP: f32 = 3.;
+const LENS_TRANSMISSION: f32 = 0.91;
+fn lens_width(radius_dip: f32) -> f32 {
+    LENS_WIDTH_DIP.min((radius_dip - LENS_CORE_RADIUS_DIP).max(0.))
+}
+fn lens_offset(depth: f32, width: f32, end: f32) -> f32 {
+    let v = (1. - depth / width).clamp(0., 1.);
+    (LENS_DISPLACE_DIP + LENS_END_EXTRA_DIP * end) * v * (0.65 + 0.35 * v)
+}
+fn smooth(v: f32) -> f32 {
+    let v = v.clamp(0., 1.);
+    v * v * (3. - 2. * v)
+}
+
+#[derive(Clone, Copy)]
+struct LensProfile {
+    offset_x: f32,
+    offset_y: f32,
+    blend: f32,
+    shade: u8,
+    reflect: f32,
+}
+fn lens_profile(
+    depth: f32,
+    width: f32,
+    d: f32,
+    top: f32,
+    side: f32,
+    rim: f32,
+) -> Option<LensProfile> {
+    if width <= 0.4 || !(0.4..width).contains(&depth) {
+        return None;
+    }
+    let end = side * side;
+    let offset = lens_offset(depth, width, end) * d;
+    let falloff = 1. - smooth((depth - 0.54 * width) / (0.46 * width));
+    let blend = (LENS_TRANSMISSION + 0.05 * end) * smooth((depth - 0.4) / 1.25) * falloff;
+    let key = (0.88 * top - 0.48 * side).max(0.).powi(2);
+    let bounce = (-0.44 * top + 0.62 * side).max(0.).powi(2);
+    let outer = (1. - (depth - 0.95).abs() / 1.3).max(0.).powi(2);
+    let inner = (1. - (depth - 0.29 * width).abs() / (0.31 * width))
+        .max(0.)
+        .powi(2);
+    let shade = (255.
+        * 0.075
+        * (1. - (depth - 0.66 * width).abs() / (0.29 * width))
+            .max(0.)
+            .powi(2)
+        * falloff)
+        .round() as u8;
+    let reflect = (0.35 + 0.65 * rim)
+        * (outer * (0.25 + 0.75 * key) + inner * (0.16 + 0.50 * key + 0.20 * bounce))
+        * falloff;
+    Some(LensProfile {
+        offset_x: -side * offset,
+        offset_y: top * offset,
+        blend,
+        shade,
+        reflect,
+    })
+}
+// Coordinates have already passed the full-band bounds check. A single
+// bilinear RGB sample avoids repeatedly interpolating the unused A channel.
+fn lens_rgb(p: &Frame, x: f32, y: f32) -> [u8; 3] {
+    let i = x as usize;
+    let j = y as usize;
+    let fx = ((x - i as f32) * 256.) as u32;
+    let fy = ((y - j as f32) * 256.) as u32;
+    let a = (256 - fx) * (256 - fy);
+    let b = fx * (256 - fy);
+    let c = (256 - fx) * fy;
+    let d = fx * fy;
+    let pa = p.data[j * p.w + i];
+    let pb = p.data[j * p.w + i + 1];
+    let pc = p.data[(j + 1) * p.w + i];
+    let pd = p.data[(j + 1) * p.w + i + 1];
+    std::array::from_fn(|k| {
+        ((u32::from(pa[k]) * a
+            + u32::from(pb[k]) * b
+            + u32::from(pc[k]) * c
+            + u32::from(pd[k]) * d
+            + 32768)
+            >> 16) as u8
+    })
+}
+
 fn polish(
+    layout: Layout,
+    finish: Finish,
+    hover: Option<(i32, f32)>,
+    wallpaper: Option<&WallpaperBand>,
+) -> Frame {
+    let wallpaper = wallpaper.filter(|band| usable_wallpaper(band, layout));
+    if wallpaper.is_some() {
+        polish_impl::<true>(layout, finish, hover, wallpaper)
+    } else {
+        polish_impl::<false>(layout, finish, hover, None)
+    }
+}
+fn polish_impl<const SAMPLED: bool>(
     layout: Layout,
     finish: Finish,
     hover: Option<(i32, f32)>,
@@ -408,16 +557,97 @@ fn polish(
     for (l, r) in [layout.apps, layout.tray] {
         let half = dh as f32 / 2.;
         let rad = half - 0.45;
+        let width = lens_width(rad / d);
+        // Use the current cached wallpaper only; the center and invalid source
+        // pixels return the original unsampled premultiplied material unchanged.
+        let sample_lens = |base: [u8; 4], profile: Option<LensProfile>, x: i32, y: usize| {
+            let (Some(band), Some(profile)) = (wallpaper, profile) else {
+                return base;
+            };
+            let sx = (layout.left - band.origin.0 + x) as f32 + profile.offset_x;
+            let sy = (layout.top - band.origin.1 - margin + y as i32) as f32 + profile.offset_y;
+            let p = &band.pixels;
+            if !(sx >= 0. && sy >= 0. && sx < (p.w - 1) as f32 && sy < (p.h - 1) as f32) {
+                return base;
+            }
+            let color = lens_rgb(p, sx, sy);
+            let luma =
+                (18. * color[0] as f32 + 183. * color[1] as f32 + 54. * color[2] as f32) / 65025.;
+            let tint_rgb = color.map(|c| (c as f32 * profile.blend * 0.96).round() as u8);
+            let transmission = [
+                tint_rgb[0],
+                tint_rgb[1],
+                tint_rgb[2],
+                (profile.blend * 255.).round() as u8,
+            ];
+            let pixel = glass::over(transmission, base);
+            let a = ((0.10 + 0.50 * luma) * profile.reflect * 255.).round() as u8;
+            let shade = ((u16::from(profile.shade) * (255 - u16::from(a)) + 127) / 255) as u8;
+            glass::over(pixel, [a, a, a, a.saturating_add(shade)])
+        };
         for y in 0..canvas.h {
             let dy = y as f32 + 0.5 - margin as f32 - half;
+            // The straight section shares a normal and optical profile for
+            // the entire scanline. Compute it once, only rounded ends vary.
+            let row_profile = if SAMPLED {
+                wallpaper.and_then(|_| {
+                    lens_profile(
+                        (rad - dy.abs()) / d,
+                        width,
+                        d,
+                        -dy / dy.abs().max(1.),
+                        0.,
+                        rim,
+                    )
+                })
+            } else {
+                None
+            };
             for x in (l - margin).max(0)..(r + margin).min(layout.w) {
                 let xx = x as f32 + 0.5;
                 let dx = xx - xx.clamp(l as f32 + half, r as f32 - half);
-                let normal = dx.hypot(dy);
+                let normal = if dx == 0. { dy.abs() } else { dx.hypot(dy) };
                 let z = rad - normal;
                 let depth = z / d;
+                let profile = if !SAMPLED {
+                    None
+                } else if dx == 0. {
+                    row_profile
+                } else {
+                    wallpaper.and_then(|_| {
+                        lens_profile(
+                            depth,
+                            width,
+                            d,
+                            -dy / normal.max(1.),
+                            dx / normal.max(1.),
+                            rim,
+                        )
+                    })
+                };
+                // Beyond 9 DIP the existing Gaussian shadow rounds to zero.
+                if depth <= -9. {
+                    canvas.data[y * canvas.w + x as usize] = [0; 4];
+                    continue;
+                }
                 if depth >= 6. {
-                    canvas.data[y * canvas.w + x as usize] = center;
+                    let mut pixel = center;
+                    if let Some((pointer, strength)) =
+                        hover.filter(|(pointer, _)| (l..r).contains(pointer))
+                    {
+                        // A compact reflection beneath the pointer, with a smooth falloff.
+                        let distance = (xx - pointer as f32) / (22. * d);
+                        let vertical = dy / (17. * d);
+                        let glow = (1. - distance * distance - vertical.powi(4)).max(0.);
+                        let alpha =
+                            (255. * 0.065 * strength.clamp(0., 1.) * glow.powi(2)).round() as u8;
+                        pixel = glass::over(pixel, [alpha, alpha, alpha, alpha]);
+                    }
+                    canvas.data[y * canvas.w + x as usize] = if SAMPLED {
+                        sample_lens(pixel, profile, x, y)
+                    } else {
+                        pixel
+                    };
                     continue;
                 }
                 let normal = normal.max(1.);
@@ -437,7 +667,7 @@ fn polish(
                 let shoulder = (1. - ((depth - 2.15) / 3.0).abs()).max(0.) * inside;
                 let shoulder = shoulder * shoulder;
                 let rolloff = (1. - depth.max(0.) / 6.0).max(0.) * inside;
-                let light = rim
+                let rim_light = rim
                     * (edge * (0.22 + 0.67 * key + 0.23 * reflected) * (1. - 0.18 * u)
                         + shoulder * (0.055 + 0.39 * key + 0.18 * reflected + 0.16 * end)
                         + rolloff * rolloff * (0.10 * end + 0.045 * reflected));
@@ -451,7 +681,7 @@ fn polish(
                             * (0.35 + 0.65 * key)
                     },
                 );
-                let light = (light + glow + inside * tint.max(0.)).clamp(0., 1.);
+                let light = (rim_light + glow + inside * tint.max(0.)).clamp(0., 1.);
                 let shadow = if depth >= 0. {
                     inside
                         * ((-tint).max(0.)
@@ -461,41 +691,17 @@ fn polish(
                     0.075 * (-((z.abs() + 1.) / (4.5 * d)).powi(2)).exp()
                 };
                 let value = (light * 255.).round() as u8;
-                let mut pixel = [
+                let pixel = [
                     value,
                     value,
                     value,
                     ((light + shadow * (1. - light)).clamp(0., 1.) * 255.).round() as u8,
                 ];
-                // Bounded wallpaper-only lens. No live application capture, and
-                // the icon/text zone remains untouched by the sampled material.
-                if let Some(band) = wallpaper.filter(|_| (0.4..5.8).contains(&depth)) {
-                    let smooth = |v: f32| {
-                        let v = v.clamp(0., 1.);
-                        v * v * (3. - 2. * v)
-                    };
-                    let lens = (1. - depth / 5.8).powi(2);
-                    let offset = (6.8 + 1.0 * end) * d * lens;
-                    let sample_x = (layout.left - band.origin.0 + x) as f32 - side * offset;
-                    let sample_y =
-                        (layout.top - band.origin.1 - margin + y as i32) as f32 + top * offset;
-                    let color = band.pixels.at(sample_x, sample_y);
-                    let blend = (0.74 + 0.08 * end)
-                        * smooth((depth - 0.4) / 1.0)
-                        * (1. - smooth((depth - 2.5) / 3.3));
-                    let transmission = [color[0], color[1], color[2]]
-                        .map(|c| (c as f32 * blend * 0.94).round() as u8);
-                    pixel = glass::over(
-                        [
-                            transmission[0],
-                            transmission[1],
-                            transmission[2],
-                            (blend * 255.).round() as u8,
-                        ],
-                        pixel,
-                    );
-                }
-                canvas.data[y * canvas.w + x as usize] = pixel;
+                canvas.data[y * canvas.w + x as usize] = if SAMPLED {
+                    sample_lens(pixel, profile, x, y)
+                } else {
+                    pixel
+                };
             }
         }
     }
@@ -559,6 +765,7 @@ impl Glass {
         let previous = self.hover.map(|(id, _)| id);
         if target.map(|(id, _)| id) == previous
             && !(target.is_some() && self.strength.is_sign_negative())
+            && !matches!((target, self.hover), (Some((_, x)), Some((_, old))) if (x - old).abs() >= 8)
         {
             return false;
         }
@@ -682,7 +889,6 @@ impl Glass {
                     .iter()
                     .any(|class| name[..count].iter().copied().eq(class.encode_utf16()));
             let was_refracting = self.refracting;
-            self.refracting = desktop;
             if desktop
                 && self
                     .wallpaper
@@ -704,9 +910,21 @@ impl Glass {
                     }
                     Err(error) => {
                         log(&format!("Wallpaper refraction unavailable: {error}"));
-                        self.refracting = false;
                     }
                 }
+            }
+            self.refracting = desktop
+                && self.wallpaper.as_ref().is_some_and(|band| {
+                    band.monitor == dimensions && usable_wallpaper(band, layout)
+                });
+            if was_refracting != self.refracting || self.base.is_none() {
+                log(if self.refracting {
+                    "Wallpaper lens active: desktop gate open, band geometry valid (Fill mapping assumed)"
+                } else if desktop {
+                    "Wallpaper lens inactive: desktop gate open, band unavailable or geometry invalid"
+                } else {
+                    "Wallpaper lens inactive: desktop gate closed"
+                });
             }
             if motion_changed
                 || was_refracting != self.refracting
@@ -1029,6 +1247,23 @@ pub fn worker(settings: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_reflection_stays_local() {
+        let layout = Layout {
+            left: 0,
+            top: 32,
+            w: 320,
+            h: 48,
+            scale: 96,
+            apps: (44, 144),
+            tray: (202, 315),
+        };
+        let base = polish(layout, Finish::default(), None, None);
+        let hover = polish(layout, Finish::default(), Some((94, 1.0)), None);
+        assert_ne!(base.data[36 * base.w + 94], hover.data[36 * hover.w + 94]);
+        assert_eq!(base.data[36 * base.w + 258], hover.data[36 * hover.w + 258]);
+    }
     #[test]
     fn respects_native_positions() {
         let controls = [
@@ -1042,6 +1277,35 @@ mod tests {
             Some([(1091, 1470), (2265, 2560)])
         );
         assert_eq!(spans(2560, 13, &controls[..2]), None)
+    }
+    #[test]
+    fn trailing_tray_padding_is_dpi_bounded() {
+        for dpi in [96, 120, 144, 192] {
+            let d = dpi as f32 / 96.;
+            let p = |x: f32| px(x, d);
+            let w = p(2560.);
+            let controls = [(p(1000.), p(1400.), false), (p(2200.), p(2500.), true)];
+            let [apps, tray] = spans(w, p(13.), &controls).unwrap();
+            let extended = tray_trailing_padding(tray, w, w, p(4.));
+            assert_eq!(extended, (tray.0, tray.1 + p(4.)));
+            assert_eq!(apps, (p(1000.) - p(13.), p(1400.) + p(13.)));
+            assert!(extended.0 > apps.1);
+            assert!(extended.1 < w);
+            assert!(extended.0 <= controls[1].0 && extended.1 >= controls[1].1);
+            // Screen edge / reserved work-area edge: never shrink native coverage.
+            let edge = (tray.0, w - 2);
+            assert_eq!(tray_trailing_padding(edge, w, w, p(4.)), (edge.0, w - 1));
+            let full = (tray.0, w);
+            assert_eq!(tray_trailing_padding(full, w, w, p(4.)), full);
+            assert_eq!(tray_trailing_padding(tray, w, tray.1 - 1, p(4.)), tray);
+            assert_eq!(
+                tray_trailing_padding(tray, w, tray.1 + 2, p(4.)),
+                (tray.0, tray.1 + 1)
+            );
+            // Negative-coordinate secondary monitor: local right limit still bounded.
+            assert_eq!(tray_right_limit(w, -w, 0, -p(20.)), w - p(20.));
+            assert_eq!(tray_right_limit(w, 0, w + p(200.), w + p(200.)), w);
+        }
     }
     #[test]
     fn wallpaper_bends_only_near_the_rim() {
@@ -1224,9 +1488,20 @@ mod tests {
                 }
                 let at = |f: &Frame, x: f32, y: f32| f.data[p(y) as usize * f.w + p(x) as usize];
                 for center in [94., 258.] {
-                    // The center carries no sampled wallpaper or hover optical glint.
+                    // The interior never samples wallpaper. The intentional local
+                    // pointer glint is bounded to 6.5% alpha and must not reach the tray.
                     assert_eq!(at(&plain, center, 34.), at(&bent, center, 34.));
-                    assert_eq!(at(&bent, center, 34.), at(&hover, center, 34.));
+                    if center == 94. {
+                        let before = at(&bent, center, 34.);
+                        let after = at(&hover, center, 34.);
+                        assert_ne!(before, after);
+                        assert!(before.iter().zip(after).all(|(a, b)| a.abs_diff(b) <= 17));
+                        for x in [70., 118.] {
+                            assert_eq!(at(&bent, x, 34.), at(&hover, x, 34.));
+                        }
+                    } else {
+                        assert_eq!(at(&bent, center, 34.), at(&hover, center, 34.));
+                    }
                     let edge = |f: &Frame| {
                         (12..19)
                             .map(|y| at(f, center, y as f32))
@@ -1247,3 +1522,16 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "material_v4_tests.rs"]
+mod material_v4_tests;
+
+#[cfg(test)]
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/reference/polish-v4.rs"
+));
+#[cfg(test)]
+#[path = "material_v5_tests.rs"]
+mod material_v5_tests;
