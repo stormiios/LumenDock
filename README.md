@@ -1,10 +1,14 @@
 # LumenDock — Taskbar Preview v0.4.2
 
+[**Download LumenDock for Windows x64**](https://github.com/stormiios/LumenDock/releases/download/v0.4.2-taskbar-preview/LumenDock-Taskbar-0.4.2-Windows-x64.zip) · [Release notes and checksum](https://github.com/stormiios/LumenDock/releases/tag/v0.4.2-taskbar-preview)
+
 Independent Rust desktop customization for the original Windows 11 taskbar. This taskbar-only preview adds rounded glass islands and a restrained optical material while Explorer continues to own its real app icons, system tray, notification access, clock and input.
 
 ## Download and test
 
-Download the Windows x64 ZIP from Releases and extract the whole folder. Run lumen.exe. Ctrl+Alt+Shift+L opens material settings. Ctrl+Alt+Shift+Q or lumen.exe --exit restores the taskbar. lumen.exe --restore additionally removes this exact copy's optional startup registration. Exit other taskbar stylers before testing.
+1. Download the Windows x64 ZIP above (530 KiB).
+2. Extract the whole folder and double-click `lumen.exe`. No Git or terminal required.
+3. Ctrl+Alt+Shift+L opens material settings. Ctrl+Alt+Shift+Q or `lumen.exe --exit` restores the taskbar. `lumen.exe --restore` additionally removes this exact copy’s optional startup registration. Exit other taskbar stylers before testing.
 
 ## Build
 
